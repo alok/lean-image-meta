@@ -1,0 +1,24 @@
+name = "image-meta"
+version = "0.1.0"
+description = "Zero-dependency total binary image header and dimension metadata reader (PNG, JPEG/EXIF, GIF, WebP, BMP, ICO, AVIF, SVG) for Lean 4"
+keywords = ["image", "metadata", "png", "jpeg", "webp", "svg", "avif", "exif", "binary"]
+license = "Apache-2.0"
+licenseFiles = ["LICENSE"]
+readmeFile = "README.md"
+reservoir = true
+defaultTargets = ["ImageMeta"]
+testDriver = "imageMetaTest"
+
+[leanOptions]
+autoImplicit = false
+
+[[lean_lib]]
+name = "ImageMeta"
+
+[[lean_exe]]
+name = "image-meta-cli"
+root = "Main"
+
+[[lean_exe]]
+name = "imageMetaTest"
+root = "Test"
