@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install elan and Lean toolchain
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: lean --version
+
+      - name: Build library, CLI, and test executable
+        run: lake build ImageMeta image-meta-cli imageMetaTest
+
+      - name: Run unit and integration test suite
+        run: lake test
+
+      - name: Check zero warnings across all Lean modules
+        run: |
+          for f in ImageMeta/Error.lean ImageMeta/Types.lean ImageMeta/Binary.lean ImageMeta/Raster.lean ImageMeta/Svg.lean ImageMeta.lean ImageMeta/CLI.lean Main.lean Test.lean; do
+            lake lean "$f" -- -DwarningAsError=true
+          done
+
+      - name: Verify zero sorry, noncomputable, partial, unsafe, or custom axioms
+        run: |
+          ! grep -rnE '\b(sorry|noncomputable|partial|unsafe|axiom)\b' ImageMeta.lean ImageMeta/ Main.lean Test.lean
+
+      - name: Smoke-test image-meta-cli
+        run: |
+          .lake/build/bin/image-meta-cli --help
+          printf '<svg xmlns="http://www.w3.org/2000/svg" width="72pt" height="36pt"/>' | .lake/build/bin/image-meta-cli inspect
+          printf '\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x10\x00\x00\x00\x08\x08\x02\x00\x00\x00\x00\x00\x00\x00' | .lake/build/bin/image-meta-cli inspect
