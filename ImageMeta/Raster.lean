@@ -757,7 +757,9 @@ private def isAvifFtyp (bytes : ByteArray) : Option (Nat × Bool) :=
       else
         let majOk := isAvifBrandAt bytes payloadStart
         let majAnim := isAvifAnimatedBrandAt bytes payloadStart
-        let (ok, anim) := checkFtypBrands bytes (payloadStart + 8) boxEnd majOk majAnim
+        -- Cap compatible-brand scan to 64 KiB (16,384 brands) so `size == 0` non-AVIF blobs fail in O(1)
+        let brandEnd := min boxEnd (min bytes.size 65536)
+        let (ok, anim) := checkFtypBrands bytes (payloadStart + 8) brandEnd majOk majAnim
         if ok then some (boxEnd, anim) else none
 
 private structure AvifMetaAcc where
@@ -806,13 +808,13 @@ private def parseIpmaItems (bytes : ByteArray) (pos endPos : Nat) (version : Nat
       let (nextPos, props) := parseIpmaProps bytes (pos + itemIdLen + 1) endPos wideProp assocCount #[]
       parseIpmaItems bytes nextPos endPos version wideProp r (acc.push (itemId, props))
 
-private def parseIpcoBoxes (bytes : ByteArray) (pos endPos : Nat) (limits : ParseLimits)
+private def parseIpcoBoxes (bytes : ByteArray) (pos endPos scanEnd : Nat) (limits : ParseLimits)
     (propIdx : Nat) (fuel : Nat) (acc : AvifMetaAcc) : Except ImageMetaError AvifMetaAcc := do
   match fuel with
   | 0 =>
     throw (ImageMetaError.limit s!"ISOBMFF box count exceeded maxChunks ({limits.maxChunks})" (some pos))
   | fuel' + 1 =>
-    if pos >= endPos then return acc
+    if pos >= endPos || pos >= scanEnd then return acc
     let (typeOff, payloadStart, boxEnd) ← readIsoBoxHeader bytes pos endPos
     let chunks' := acc.chunksUsed + 1
     if chunks' > limits.maxChunks then
@@ -851,16 +853,18 @@ private def parseIpcoBoxes (bytes : ByteArray) (pos endPos : Nat) (limits : Pars
         else pure acc0
       else if eqFourCC bytes typeOff 'a' 'u' 'x' 'C' then
         -- FullBox (4B) + NUL-terminated URN (alpha URN contains "auxiliary:alpha" or "auxid:1")
+        let urnEnd := min boxEnd scanEnd
         let isAlpha :=
-          payloadStart + 4 < boxEnd &&
-          (containsAsciiRange bytes (payloadStart + 4) boxEnd "auxiliary:alpha" ||
-           containsAsciiRange bytes (payloadStart + 4) boxEnd "auxid:1")
+          payloadStart + 4 < urnEnd &&
+          (containsAsciiRange bytes (payloadStart + 4) urnEnd "auxiliary:alpha" ||
+           containsAsciiRange bytes (payloadStart + 4) urnEnd "auxid:1")
         pure (if isAlpha then { acc0 with hasAlphaAux := true } else acc0)
       else
         pure acc0
-    parseIpcoBoxes bytes boxEnd endPos limits (propIdx + 1) fuel' acc1
+    if boxEnd >= scanEnd then return acc1
+    else parseIpcoBoxes bytes boxEnd endPos scanEnd limits (propIdx + 1) fuel' acc1
 
-private def walkIsoBoxes (bytes : ByteArray) (pos endPos : Nat) (limits : ParseLimits)
+private def walkIsoBoxes (bytes : ByteArray) (pos endPos scanEnd : Nat) (limits : ParseLimits)
     (depth : Nat) (fuel : Nat) (acc : AvifMetaAcc) : Except ImageMetaError AvifMetaAcc := do
   match depth, fuel with
   | 0, _ =>
@@ -868,22 +872,24 @@ private def walkIsoBoxes (bytes : ByteArray) (pos endPos : Nat) (limits : ParseL
   | _, 0 =>
     throw (ImageMetaError.limit s!"ISOBMFF box count exceeded maxChunks ({limits.maxChunks})" (some pos))
   | depth' + 1, fuel' + 1 =>
-    if pos >= endPos then return acc
+    if pos >= endPos || pos >= scanEnd then return acc
+    -- Validate box truncation strictly against the true container/file `endPos`, NOT `scanEnd`!
     let (typeOff, payloadStart, boxEnd) ← readIsoBoxHeader bytes pos endPos
     let chunks' := acc.chunksUsed + 1
     if chunks' > limits.maxChunks then
       throw (ImageMetaError.limit s!"ISOBMFF box count exceeded maxChunks ({limits.maxChunks})" (some pos))
     let acc0 := { acc with chunksUsed := chunks' }
+    let childScanEnd := min boxEnd scanEnd
     let acc1 ←
       if eqFourCC bytes typeOff 'm' 'e' 't' 'a' then
         -- `meta` is a FullBox: 4-byte version/flags header precedes child boxes
         if payloadStart + 4 <= boxEnd then
-          walkIsoBoxes bytes (payloadStart + 4) boxEnd limits depth' (limits.maxChunks + 1 - chunks') acc0
+          walkIsoBoxes bytes (payloadStart + 4) boxEnd childScanEnd limits depth' (limits.maxChunks + 1 - chunks') acc0
         else pure acc0
       else if eqFourCC bytes typeOff 'i' 'p' 'r' 'p' then
-        walkIsoBoxes bytes payloadStart boxEnd limits depth' (limits.maxChunks + 1 - chunks') acc0
+        walkIsoBoxes bytes payloadStart boxEnd childScanEnd limits depth' (limits.maxChunks + 1 - chunks') acc0
       else if eqFourCC bytes typeOff 'i' 'p' 'c' 'o' then
-        parseIpcoBoxes bytes payloadStart boxEnd limits 1 (limits.maxChunks + 1 - chunks') acc0
+        parseIpcoBoxes bytes payloadStart boxEnd childScanEnd limits 1 (limits.maxChunks + 1 - chunks') acc0
       else if eqFourCC bytes typeOff 'p' 'i' 't' 'm' then
         if payloadStart + 6 <= boxEnd then
           let ver := (u8? bytes payloadStart).getD 0
@@ -899,12 +905,13 @@ private def walkIsoBoxes (bytes : ByteArray) (pos endPos : Nat) (limits : ParseL
           let flagsLo := (u8? bytes (payloadStart + 3)).getD 0
           let wideProp := (flagsLo &&& 1) != 0
           let entryCount := min ((be32? bytes (payloadStart + 4)).getD 0) limits.maxChunks
-          let assocs := parseIpmaItems bytes (payloadStart + 8) boxEnd ver wideProp entryCount acc0.ipmaAssocs
+          let assocs := parseIpmaItems bytes (payloadStart + 8) childScanEnd ver wideProp entryCount acc0.ipmaAssocs
           pure { acc0 with ipmaAssocs := assocs }
         else pure acc0
       else
         pure acc0
-    walkIsoBoxes bytes boxEnd endPos limits (depth' + 1) fuel' acc1
+    if boxEnd >= scanEnd then return acc1
+    else walkIsoBoxes bytes boxEnd endPos scanEnd limits (depth' + 1) fuel' acc1
 
 /-- Parse AVIF / HEIF ISOBMFF container header (`ftyp` → `meta` → `iprp` → `ipco` → `ispe`/`irot`/`auxC`). -/
 def parseAvif (bytes : ByteArray) (limits : ParseLimits := {}) : Except ImageMetaError ImageInfo := do
@@ -912,14 +919,12 @@ def parseAvif (bytes : ByteArray) (limits : ParseLimits := {}) : Except ImageMet
   let some (afterFtyp, isAnimBrand) := isAvifFtyp bytes
     | throw (ImageMetaError.malformed "avif" "missing or unsupported AVIF/HEIF ftyp box" (some 0))
   let scanEnd := min bytes.size limits.maxScanBytes
-  let acc ← walkIsoBoxes bytes afterFtyp scanEnd limits limits.maxBoxDepth (limits.maxChunks + 1) {}
-  -- Resolve primary item property associations via `pitm` + `ipma` when present, else first `ispe`
+  let acc ← walkIsoBoxes bytes afterFtyp bytes.size scanEnd limits limits.maxBoxDepth (limits.maxChunks + 1) {}
+  -- Resolve primary item property associations by concatenating ALL `ipma` entries for `pid` (ISO/IEC 23008-12 §9.3.1)
   let primProps : Array Nat :=
     match acc.primaryItemId? with
     | some pid =>
-      match acc.ipmaAssocs.find? (fun p => p.1 == pid) with
-      | some (_, props) => props
-      | none => #[]
+      acc.ipmaAssocs.foldl (fun out p => if p.1 == pid then out ++ p.2 else out) #[]
     | none => #[]
   let chosenIspe? : Option (Nat × Nat) :=
     if !primProps.isEmpty then
