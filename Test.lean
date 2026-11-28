@@ -239,6 +239,17 @@ private def testSvgParsing : TestM Unit := do
   checkSvgErr "svg duplicate attr" "<svg width=\"10\" width=\"20\" height=\"30\"/>" .malformed
   checkSvgErr "svg missing space between attrs" "<svg width=\"10\"height=\"20\"/>" .malformed
   checkSvgErr "svg bad xml decl" "<?xml bad=\"1.0\"?><svg width=\"10\" height=\"10\"/>" .malformed
+  checkSvgErr "svg uppercase <?XML?>" "<?XML version=\"1.0\"?><svg width=\"10\" height=\"10\"/>" .malformed
+  checkSvgErr "svg misordered xml decl" "<?xml encoding=\"UTF-8\" version=\"1.0\"?><svg width=\"10\" height=\"10\"/>" .malformed
+  checkSvgErr "svg duplicate version xml decl" "<?xml version=\"1.0\" version=\"1.0\"?><svg width=\"10\" height=\"10\"/>" .malformed
+  checkSvgErr "svg xml version 2.0" "<?xml version=\"2.0\"?><svg width=\"10\" height=\"10\"/>" .malformed
+  checkSvgErr "svg xml bad standalone" "<?xml version=\"1.0\" standalone=\"maybe\"?><svg width=\"10\" height=\"10\"/>" .malformed
+  checkSvgDims "svg valid full xml decl"
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><svg width=\"12\" height=\"34\"/>" 12 34
+  checkSvgDims "svg tiny viewBox preserves exact aspect ratio"
+    "<svg width=\"100\" viewBox=\"0 0 1e-15 2e-15\"/>" 100 200
+  checkSvgDims "svg huge viewBox preserves exact aspect ratio"
+    "<svg height=\"200\" viewBox=\"0 0 1e200 2e200\"/>" 100 200
   checkSvgErr "non-svg HTML root" "<html><body>hello</body></html>" .unsupported
   check "looksLikeSvg rejects HTML" (!Svg.looksLikeSvg "<html><body>hi</body></html>".toUTF8)
   check "looksLikeSvg rejects <svgfoo>" (!Svg.looksLikeSvg "<svgfoo width=\"10\" height=\"10\"/>".toUTF8)

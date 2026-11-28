@@ -2,6 +2,7 @@
 Copyright (c) 2026 Alok Singh. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
 -/
+import Std.Data.HashSet.Basic
 import ImageMeta.Error
 import ImageMeta.Types
 
@@ -212,29 +213,72 @@ private def isValidFiniteNumber (s : String) : Bool :=
       let order : Int := Int.ofNat (n.sigDigits.size - 1) + n.exp10
       order ≤ 308
 
-/-- Convert a parsed strictly positive number into a `PosRat`, respecting IEEE 754 finiteness
-    and rejecting values guaranteed to exceed `maxDim` (with headroom for CSS unit factors). -/
-private def parsedNumberToPosRat? (n : ParsedNumber) (maxOrder : Int := 14) : Option PosRat := Id.run do
+/-- Exact positive scientific decimal `mantissa * 10^exp10` (`mantissa > 0`, IEEE 754 finite order). -/
+private structure PosSci where
+  mantissa : Nat
+  sigLen : Nat
+  exp10 : Int
+  deriving Repr
+
+private def natDecimalDigits (n : Nat) : Nat :=
+  (Nat.toDigits 10 n).length
+
+/-- Convert a parsed strictly positive number into a `PosSci` within IEEE 754 finite range. -/
+private def parsedNumberToPosSci? (n : ParsedNumber) : Option PosSci := Id.run do
   if n.isNeg || n.isZero || n.sigDigits.isEmpty then
     return none
   let order : Int := Int.ofNat (n.sigDigits.size - 1) + n.exp10
-  if order < -308 || order > maxOrder then
+  if order < -308 || order > 308 then
     return none
-  if order < -12 then
-    return some { num := 1, den := natPow10 15 }
-
   let mut mantissa : Nat := 0
   for d in n.sigDigits do
     mantissa := mantissa * 10 + d
+  if mantissa == 0 then
+    return none
+  return some { mantissa, sigLen := n.sigDigits.size, exp10 := n.exp10 }
 
-  if n.exp10 ≥ 0 then
-    let k := n.exp10.toNat
-    PosRat.normalize (mantissa * natPow10 k) 1
+/-- Convert a `PosSci` to a bounded `PosRat`, rejecting values guaranteed to exceed `maxDim`. -/
+private def posSciToPosRat? (s : PosSci) (maxOrder : Int := 14) : Option PosRat :=
+  let order : Int := Int.ofNat (s.sigLen - 1) + s.exp10
+  if order > maxOrder then
+    none
+  else if order < -12 then
+    some { num := 1, den := natPow10 15 }
+  else if s.exp10 ≥ 0 then
+    PosRat.normalize (s.mantissa * natPow10 s.exp10.toNat) 1
   else
-    let k := (-n.exp10).toNat
+    let k := (-s.exp10).toNat
     if k > 56 then
-      return some { num := 1, den := natPow10 15 }
-    PosRat.normalize mantissa (natPow10 k)
+      some { num := 1, den := natPow10 15 }
+    else
+      PosRat.normalize s.mantissa (natPow10 k)
+
+/-- Scale a positive rational dimension `base` by the exact ratio `numSci / denSci`,
+    cancelling shared decimal exponents before forming powers of 10 (preserves tiny `viewBox` ratios
+    like `1e-15 : 2e-15` without underflow or overflow). -/
+private def scaleBySciRatio? (base : PosRat) (numSci denSci : PosSci) (maxOrder : Int := 14) :
+    Option PosRat :=
+  let rawNum := base.num * numSci.mantissa
+  let rawDen := base.den * denSci.mantissa
+  let g := Nat.gcd rawNum rawDen
+  let num := rawNum / g
+  let den := rawDen / g
+  let relExp : Int := numSci.exp10 - denSci.exp10
+  let approxOrder : Int := Int.ofNat (natDecimalDigits num) - Int.ofNat (natDecimalDigits den) + relExp
+  if approxOrder > maxOrder + 2 then
+    none
+  else if approxOrder < -14 then
+    some { num := 1, den := natPow10 15 }
+  else if relExp ≥ 0 then
+    PosRat.normalize (num * natPow10 relExp.toNat) den
+  else
+    PosRat.normalize num (den * natPow10 (-relExp).toNat)
+
+/-- Convert a parsed strictly positive number into a `PosRat`, respecting IEEE 754 finiteness
+    and rejecting values guaranteed to exceed `maxDim` (with headroom for CSS unit factors). -/
+private def parsedNumberToPosRat? (n : ParsedNumber) (maxOrder : Int := 14) : Option PosRat := do
+  let sci ← parsedNumberToPosSci? n
+  posSciToPosRat? sci maxOrder
 
 /-- Exact W3C CSS Values 4 (96 DPI) rational factor converting unit to CSS pixels. -/
 private def cssUnitFactor? (unitLower : String) : Option PosRat :=
@@ -370,8 +414,8 @@ private def splitViewBoxTokens (raw : String) : Array String := Id.run do
     out := out.push (String.ofList cur.toList)
   return out
 
-/-- Parse SVG `viewBox` (`minX minY width height`) into exact positive rational `(width, height)`. -/
-private def parseViewBoxRat? (raw : String) : Option (PosRat × PosRat) := do
+/-- Parse SVG `viewBox` (`minX minY width height`) into exact positive scientific `(width, height)`. -/
+private def parseViewBoxSci? (raw : String) : Option (PosSci × PosSci) := do
   let parts := splitViewBoxTokens raw
   if parts.size != 4 then
     none
@@ -385,13 +429,15 @@ private def parseViewBoxRat? (raw : String) : Option (PosRat × PosRat) := do
     else
       let wParsed ← parseNumberChars? wStr.toList
       let hParsed ← parseNumberChars? hStr.toList
-      let wRat ← parsedNumberToPosRat? wParsed
-      let hRat ← parsedNumberToPosRat? hParsed
-      return (wRat, hRat)
+      let wSci ← parsedNumberToPosSci? wParsed
+      let hSci ← parsedNumberToPosSci? hParsed
+      return (wSci, hSci)
 
 /-- Parse SVG `viewBox` (`minX minY width height`) into positive integer `(width, height)`. -/
 def parseViewBox? (raw : String) (maxDim : Nat := 2_147_483_647) : Option (Nat × Nat) := do
-  let (wRat, hRat) ← parseViewBoxRat? raw
+  let (wSci, hSci) ← parseViewBoxSci? raw
+  let wRat ← posSciToPosRat? wSci
+  let hRat ← posSciToPosRat? hSci
   let w ← PosRat.roundPos? wRat maxDim
   let h ← PosRat.roundPos? hRat maxDim
   return (w, h)
@@ -486,14 +532,35 @@ private def scanUntilCommentEnd (bytes : ByteArray) (start limit : Nat) : Except
       break
   return .error false
 
-/-- Validate an `<?xml ...?>` declaration body (must contain `version="..."` / `'...'` and well-formed pseudo-attrs). -/
+/-- XML 1.0 §2.8 `[26] VersionNum ::= '1.' [0-9]+`. -/
+private def isValidXmlVersion (s : String) : Bool :=
+  match s.toList with
+  | '1' :: '.' :: d :: rest => isAsciiDigit d && rest.all isAsciiDigit
+  | _ => false
+
+/-- XML 1.0 §4.3.3 `[81] EncName ::= [A-Za-z] ([A-Za-z0-9._] | '-')*`. -/
+private def isValidXmlEncoding (s : String) : Bool :=
+  match s.toList with
+  | c :: rest =>
+    (('A' ≤ c && c ≤ 'Z') || ('a' ≤ c && c ≤ 'z')) &&
+      rest.all fun ch =>
+        ('A' ≤ ch && ch ≤ 'Z') || ('a' ≤ ch && ch ≤ 'z') || isAsciiDigit ch ||
+        ch == '.' || ch == '_' || ch == '-'
+  | [] => false
+
+/-- Validate an `<?xml ...?>` declaration body strictly per XML 1.0 §2.8 `[23]`:
+    mandatory `version="1.[0-9]+"` first, optional `encoding`, optional `standalone="yes"|"no"`,
+    strictly ordered and non-duplicated. -/
 private def validateXmlDeclBody (bytes : ByteArray) (lo hi : Nat) : Bool := Id.run do
+  -- Whitespace is mandatory between `<?xml` and `version`
+  if lo ≥ hi || !isAsciiSpaceByte (bytes.get! lo) then
+    return false
   let mut i := skipSpaces bytes lo hi
-  let mut sawVersion := false
+  -- stage: 0 = expecting `version`, 1 = after `version`, 2 = after `encoding`, 3 = after `standalone`
+  let mut stage : Nat := 0
   for _ in [0 : hi - lo + 1] do
     if i ≥ hi then
-      return sawVersion
-    -- Parse pseudo-attribute name (ASCII letters/underscore/hyphen)
+      return stage ≥ 1
     let nameStart := i
     for _ in [0 : hi - i] do
       if i < hi && (isAsciiLetterByte (bytes.get! i) || bytes.get! i == 0x5F || bytes.get! i == 0x2D) then
@@ -523,17 +590,30 @@ private def validateXmlDeclBody (bytes : ByteArray) (lo hi : Nat) : Bool := Id.r
         break
     if i ≥ hi || i == valStart then
       return false
+    let attrVal := match String.fromUTF8? (bytes.extract valStart i) with
+      | some s => s
+      | none => ""
     i := i + 1 -- consume closing quote
     if attrName == "version" then
-      sawVersion := true
-    else if attrName != "encoding" && attrName != "standalone" then
+      if stage != 0 || !isValidXmlVersion attrVal then
+        return false
+      stage := 1
+    else if attrName == "encoding" then
+      if stage != 1 || !isValidXmlEncoding attrVal then
+        return false
+      stage := 2
+    else if attrName == "standalone" then
+      if (stage != 1 && stage != 2) || (attrVal != "yes" && attrVal != "no") then
+        return false
+      stage := 3
+    else
       return false
-    -- Require whitespace if another attribute follows
+    -- Require whitespace if another pseudo-attribute follows
     let nextI := skipSpaces bytes i hi
     if nextI < hi && nextI == i then
       return false
     i := nextI
-  return sawVersion
+  return stage ≥ 1
 
 /-- Skip a `<!DOCTYPE ...>` declaration (validating root name, optional PUBLIC/SYSTEM literals,
     and optional internal subset `[...]`) without expanding any entities.
@@ -699,8 +779,9 @@ private def findSvgTagAfterName (bytes : ByteArray) (limits : ParseLimits) :
           | .ok s => pure s
           | .error err => return .error err
         if asciiLowerString targetName == "xml" then
-          -- XML declaration must appear at byte 0 (after BOM) and have valid `version=...`
-          if sawAnyMarkup || i != bomEnd || !validateXmlDeclBody bytes tEnd (next - 2) then
+          -- XML 1.0 §2.6 & §2.8: only exact lowercase `<?xml` at byte 0 (after BOM) is allowed
+          if targetName != "xml" || sawAnyMarkup || i != bomEnd ||
+              !validateXmlDeclBody bytes tEnd (next - 2) then
             return .error (ImageMetaError.malformed "svg" "malformed XML declaration" (some i))
         sawAnyMarkup := true
         i := next
@@ -774,7 +855,7 @@ private def parseSvgRootAttrs (bytes : ByteArray) (start : Nat) (limits : ParseL
   let limit := min total limits.maxSvgBytes
   let mut i := start
   let mut attrs : SvgRootAttrs := {}
-  let mut seenNames : Array String := #[]
+  let mut seenNames : Std.HashSet String := {}
   let mut needSpace := false
 
   for _ in [0 : limit - start + 1] do
@@ -812,7 +893,7 @@ private def parseSvgRootAttrs (bytes : ByteArray) (start : Nat) (limits : ParseL
       | .error err => return .error err
     if seenNames.contains attrName then
       return .error (ImageMetaError.malformed "svg" s!"duplicate attribute '{attrName}' in <svg> start tag" (some nameStart))
-    seenNames := seenNames.push attrName
+    seenNames := seenNames.insert attrName
 
     i := skipSpaces bytes i limit
     if i ≥ limit then
@@ -888,29 +969,38 @@ def parseSvgBytes (bytes : ByteArray) (opts : SvgOptions := {}) (limits : ParseL
   let wRat? := attrs.width?.bind absolutePixelsRat?
   let hRat? := attrs.height?.bind absolutePixelsRat?
   let vbRaw? := attrs.viewBoxExact?.orElse (fun _ => attrs.viewBoxLower?)
-  let vbRat? := vbRaw?.bind parseViewBoxRat?
+  let vbSci? := vbRaw?.bind parseViewBoxSci?
 
   let (finalWRat, finalHRat) ←
     match wRat?, hRat? with
     | some w, some h => pure (w, h)
     | none, none =>
       if opts.allowViewBoxFallback then
-        match vbRat? with
-        | some (vw, vh) => pure (vw, vh)
+        match vbSci? with
+        | some (vw, vh) =>
+          match posSciToPosRat? vw, posSciToPosRat? vh with
+          | some vrw, some vrh => pure (vrw, vrh)
+          | _, _ => throw (ImageMetaError.limit s!"SVG viewBox dimension exceeds maxDimension ({limits.maxDimension})")
         | none => throw (ImageMetaError.malformed "svg" "SVG missing valid width/height and viewBox")
       else
         throw (ImageMetaError.malformed "svg" "SVG missing explicit CSS absolute width and height")
     | some w, none =>
       if opts.allowViewBoxFallback then
-        match vbRat? with
-        | some (vw, vh) => pure (w, PosRat.mul w (PosRat.div vh vw))
+        match vbSci? with
+        | some (vw, vh) =>
+          match scaleBySciRatio? w vh vw with
+          | some scaledH => pure (w, scaledH)
+          | none => throw (ImageMetaError.limit s!"SVG scaled height exceeds maxDimension ({limits.maxDimension})")
         | none => throw (ImageMetaError.malformed "svg" "SVG missing valid height and viewBox")
       else
         throw (ImageMetaError.malformed "svg" "SVG missing explicit CSS absolute height")
     | none, some h =>
       if opts.allowViewBoxFallback then
-        match vbRat? with
-        | some (vw, vh) => pure (PosRat.mul h (PosRat.div vw vh), h)
+        match vbSci? with
+        | some (vw, vh) =>
+          match scaleBySciRatio? h vw vh with
+          | some scaledW => pure (scaledW, h)
+          | none => throw (ImageMetaError.limit s!"SVG scaled width exceeds maxDimension ({limits.maxDimension})")
         | none => throw (ImageMetaError.malformed "svg" "SVG missing valid width and viewBox")
       else
         throw (ImageMetaError.malformed "svg" "SVG missing explicit CSS absolute width")
